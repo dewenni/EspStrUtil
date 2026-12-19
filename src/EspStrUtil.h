@@ -3,7 +3,12 @@
 #include <Arduino.h>
 #include <cctype>
 #include <cstring>
+#include <esp_idf_version.h>
+#if ESP_IDF_VERSION_MAJOR >= 6
+#include <psa/crypto.h>
+#else
 #include <mbedtls/aes.h>
+#endif
 #include <mbedtls/base64.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -13,6 +18,49 @@ class EspStrUtil {
 
 private:
   static constexpr size_t AES_BLOCK_SIZE = 16;
+  static constexpr size_t AES_KEY_SIZE = 16;
+
+  // Keep the existing format so configurations can be read across IDF versions.
+  static bool cryptPassword(const unsigned char *key, const unsigned char *input,
+                            unsigned char *output, size_t length, bool encrypt) {
+    if (length == 0 || length % AES_BLOCK_SIZE != 0)
+      return false;
+
+#if ESP_IDF_VERSION_MAJOR >= 6
+    if (psa_crypto_init() != PSA_SUCCESS)
+      return false;
+
+    constexpr psa_algorithm_t algorithm = PSA_ALG_ECB_NO_PADDING;
+    psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+    psa_set_key_type(&attributes, PSA_KEY_TYPE_AES);
+    psa_set_key_algorithm(&attributes, algorithm);
+    psa_set_key_usage_flags(&attributes, encrypt ? PSA_KEY_USAGE_ENCRYPT
+                                                 : PSA_KEY_USAGE_DECRYPT);
+    psa_key_id_t keyId;
+    if (psa_import_key(&attributes, key, AES_KEY_SIZE, &keyId) != PSA_SUCCESS)
+      return false;
+
+    size_t outputLength = 0;
+    psa_status_t status = encrypt
+        ? psa_cipher_encrypt(keyId, algorithm, input, length, output, length,
+                             &outputLength)
+        : psa_cipher_decrypt(keyId, algorithm, input, length, output, length,
+                             &outputLength);
+    psa_destroy_key(keyId);
+    return status == PSA_SUCCESS && outputLength == length;
+#else
+    mbedtls_aes_context aes;
+    mbedtls_aes_init(&aes);
+    int status = encrypt ? mbedtls_aes_setkey_enc(&aes, key, AES_KEY_SIZE * 8)
+                         : mbedtls_aes_setkey_dec(&aes, key, AES_KEY_SIZE * 8);
+    int mode = encrypt ? MBEDTLS_AES_ENCRYPT : MBEDTLS_AES_DECRYPT;
+    for (size_t i = 0; i < length && status == 0; i += AES_BLOCK_SIZE) {
+      status = mbedtls_aes_crypt_ecb(&aes, mode, input + i, output + i);
+    }
+    mbedtls_aes_free(&aes);
+    return status == 0;
+#endif
+  }
 
   // add PKCS7-Padding
   static size_t addPadding(unsigned char *buffer, size_t dataLength,
@@ -66,15 +114,8 @@ public:
     if (paddedLength == 0)
       return false; // Padding-error
 
-    mbedtls_aes_context aes;
-    mbedtls_aes_init(&aes);
-    mbedtls_aes_setkey_enc(&aes, key, 128);
-
-    for (size_t i = 0; i < paddedLength; i += AES_BLOCK_SIZE) {
-      mbedtls_aes_crypt_ecb(&aes, MBEDTLS_AES_ENCRYPT, paddedInput + i,
-                            encrypted + i);
-    }
-    mbedtls_aes_free(&aes);
+    if (!cryptPassword(key, paddedInput, encrypted, paddedLength, true))
+      return false;
 
     size_t base64Length = 0;
     if (mbedtls_base64_encode((unsigned char *)output, maxOutputSize,
@@ -110,15 +151,8 @@ public:
       return false; // error Base64-decoding
     }
 
-    mbedtls_aes_context aes;
-    mbedtls_aes_init(&aes);
-    mbedtls_aes_setkey_dec(&aes, key, 128);
-
-    for (size_t i = 0; i < encryptedLength; i += AES_BLOCK_SIZE) {
-      mbedtls_aes_crypt_ecb(&aes, MBEDTLS_AES_DECRYPT, encrypted + i,
-                            decrypted + i);
-    }
-    mbedtls_aes_free(&aes);
+    if (!cryptPassword(key, encrypted, decrypted, encryptedLength, false))
+      return false;
 
     size_t actualLength = removePadding(decrypted, encryptedLength);
     if (actualLength == 0 || actualLength >= maxOutputSize) {
